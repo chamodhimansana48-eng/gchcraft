@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>GCH Mini Craft 3D — Trees, Water & Sound</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { overflow: hidden; background: #0b1020; font-family: system-ui, sans-serif; color: #fff; }
+    #hud {
+      position: fixed; top: 14px; left: 14px;
+      background: rgba(10, 15, 28, 0.72);
+      backdrop-filter: blur(8px);
+      padding: 10px 14px; border-radius: 12px;
+      font-size: 13px; line-height: 1.5;
+      border: 1px solid rgba(56, 189, 248, 0.3);
+      pointer-events: none;
+    }
+    #crosshair {
+      position: fixed; top: 50%; left: 50%;
+      width: 14px; height: 14px; margin: -7px 0 0 -7px;
+      border: 2px solid rgba(255,255,255,0.9); border-radius: 50%;
+      box-shadow: 0 0 8px rgba(56,189,248,0.8);
+      pointer-events: none;
+    }
+    #hotbar {
+      position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%);
+      display: flex; gap: 8px;
+      background: rgba(10, 15, 28, 0.65);
+      backdrop-filter: blur(8px);
+      padding: 8px 10px; border-radius: 12px;
+      border: 1px solid rgba(255,255,255,0.12);
+    }
+    .slot {
+      padding: 7px 12px; border-radius: 8px; font-size: 12px; font-weight: 600;
+      background: rgba(15, 23, 42, 0.85); border: 2px solid transparent;
+      transition: transform 0.15s, border-color 0.15s;
+    }
+    .slot.active {
+      border-color: #38bdf8;
+      box-shadow: 0 0 12px rgba(56, 189, 248, 0.45);
+      transform: translateY(-2px);
+    }
+  </style>
+</head>
+<body>
+  <div id="hud">
+    <b>Click canvas to play</b> (ESC to release mouse)<br/>
+    WASD: Move • Space: Jump • Left Click: Break • Right Click: Place<br/>
+    <b>1–5:</b> Block Type • <b>B:</b> AI Neon Tower • <b>T:</b> Day/Night Toggle
+  </div>
+  <div id="crosshair"></div>
+  <div id="hotbar">
+    <div id="s1" class="slot active">1: Grass</div>
+    <div id="s2" class="slot">2: Stone</div>
+    <div id="s3" class="slot">3: AI Neon</div>
+    <div id="s4" class="slot">4: Wood</div>
+    <div id="s5" class="slot">5: Leaves</div>
+  </div>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.165.0/build/three.module.js"
+      }
+    }
+  </script>
+  <script type="module">
+    import * as THREE from 'three';
+
+    // --- Sound Effects Engine (Web Audio API - No external files needed) ---
+    let audioCtx = null;
+    function initAudio() {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+    }
+    function playSound(type) {
+      if (!audioCtx) return;
+      const now = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+
+      if (type === 'break') {
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(190, now);
+        osc.frequency.exponentialRampToValueAtTime(55, now + 0.09);
+        gain.gain.setValueAtTime(0.22, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+        osc.start(now); osc.stop(now + 0.09);
+      } else if (type === 'place') {
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(320, now);
+        osc.frequency.exponentialRampToValueAtTime(160, now + 0.06);
+        gain.gain.setValueAtTime(0.18, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
+        osc.start(now); osc.stop(now + 0.06);
+      } else if (type === 'jump') {
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(180, now);
+        osc.frequency.exponentialRampToValueAtTime(420, now + 0.12);
+        gain.gain.setValueAtTime(0.12, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+        osc.start(now); osc.stop(now + 0.12);
+      } else if (type === 'ai') {
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(440, now);
+        osc.frequency.setValueAtTime(660, now + 0.08);
+        osc.frequency.setValueAtTime(880, now + 0.16);
+        gain.gain.setValueAtTime(0.15, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
+        osc.start(now); osc.stop(now + 0.35);
+      }
+    }
+
+    // --- Scene & Renderer ---
+    const scene = new THREE.Scene();
+    let isNight = false;
+    const skyColors = { day: 0x1e293b, night: 0x090d1a };
+    scene.background = new THREE.Color(skyColors.day);
+    scene.fog = new THREE.FogExp2(skyColors.day, 0.02);
+
+    const camera = new THREE.PerspectiveCamera(72, window.innerWidth / window.innerHeight, 0.1, 180);
+    const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.15;
+    document.body.appendChild(renderer.domElement);
+
+    // --- Lights ---
+    const hemiLight = new THREE.HemisphereLight(0xfde68a, 0x1e293b, 0.9);
+    scene.add(hemiLight);
+
+    const sun = new THREE.DirectionalLight(0xffedd5, 2.2);
+    sun.position.set(22, 32, 18);
+    sun.castShadow = true;
+    sun.shadow.mapSize.width = 2048;
+    sun.shadow.mapSize.height = 2048;
+    sun.shadow.camera.near = 1;
+    sun.shadow.camera.far = 90;
+    const d = 24;
+    sun.shadow.camera.left = -d; sun.shadow.camera.right = d;
+    sun.shadow.camera.top = d; sun.shadow.camera.bottom = -d;
+    scene.add(sun);
+
+    // Stars
+    const starGeo = new THREE.BufferGeometry();
+    const starPos = [];
+    for (let i = 0; i < 600; i++) {
+      starPos.push((Math.random() - 0.5) * 140, 15 + Math.random() * 55, (Math.random() - 0.5) * 140);
+    }
+    starGeo.setAttribute('position', new THREE.Float32BufferAttribute(starPos, 3));
+    const stars = new THREE.Points(starGeo, new THREE.PointsMaterial({ color: 0xffffff, size: 0.25 }));
+    scene.add(stars);
+
+    // --- Animated Water Plane ---
+    const waterGeo = new THREE.PlaneGeometry(160, 160, 32, 32);
+    const waterMat = new THREE.MeshStandardMaterial({
+      color: 0x0284c7,
+      transparent: true,
+      opacity: 0.72,
+      roughness: 0.15,
+      metalness: 0.45
+    });
+    const water = new THREE.Mesh(waterGeo, waterMat);
+    water.rotation.x = -Math.PI / 2;
+    water.position.y = -0.25;
+    water.receiveShadow = true;
+    scene.add(water);
+
+    // --- Procedural Pixel Textures ---
+    function makePixelTexture(baseColor, accentColor, noiseCount = 90, glow = false) {
+      const c = document.createElement('canvas');
+      c.width = 16; c.height = 16;
+      const ctx = c.getContext('2d');
+      ctx.fillStyle = baseColor;
+      ctx.fillRect(0, 0, 16, 16);
+      for (let i = 0; i < noiseCount; i++) {
+        ctx.fillStyle = accentColor;
+        ctx.globalAlpha = 0.25 + Math.random() * 0.45;
+        ctx.fillRect(Math.floor(Math.random() * 16), Math.floor(Math.random() * 16), 1, 1);
+      }
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = glow ? 'rgba(255,255,255,0.65)' : 'rgba(0,0,0,0.22)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(0.5, 0.5, 15, 15);
+      const tex = new THREE.CanvasTexture(c);
+      tex.magFilter = THREE.NearestFilter;
+      tex.minFilter = THREE.NearestFilter;
+      tex.colorSpace = THREE.SRGBColorSpace;
+      return tex;
+    }
+
+    const grassTopTex = makePixelTexture('#22c55e', '#15803d', 110);
+    const grassSideTex = makePixelTexture('#78350f', '#451a03', 80);
+    const stoneTex = makePixelTexture('#64748b', '#334155', 110);
+    const neonTex = makePixelTexture('#0ea5e9', '#bae6fd', 40, true);
+    const woodTex = makePixelTexture('#713f12', '#422006', 95);
+    const leafTex = makePixelTexture('#16a34a', '#14532d', 120);
+
+    const blockGeo = new THREE.BoxGeometry(1, 1, 1);
+    const mats = {
+      grass: [
+        new THREE.MeshStandardMaterial({ map: grassSideTex, roughness: 0.85 }),
+        new THREE.MeshStandardMaterial({ map: grassSideTex, roughness: 0.85 }),
+        new THREE.MeshStandardMaterial({ map: grassTopTex, roughness: 0.75 }),
+        new THREE.MeshStandardMaterial({ map: grassSideTex, roughness: 0.9 }),
+        new THREE.MeshStandardMaterial({ map: grassSideTex, roughness: 0.85 }),
+        new THREE.MeshStandardMaterial({ map: grassSideTex, roughness: 0.85 })
+      ],
+      stone: new THREE.MeshStandardMaterial({ map: stoneTex, roughness: 0.9, metalness: 0.05 }),
+      neon: new THREE.MeshStandardMaterial({
+        map: neonTex, color: 0x38bdf8,
+        emissive: 0x0284c7, emissiveIntensity: 1.4,
+        roughness: 0.2, metalness: 0.3
+      }),
+      wood: new THREE.MeshStandardMaterial({ map: woodTex, roughness: 0.95 }),
+      leaves: new THREE.MeshStandardMaterial({ map: leafTex, roughness: 0.8 })
+    };
+
+    const blocks = [];
+    const particles = [];
+    const pGeo = new THREE.BoxGeometry(0.14, 0.14, 0.14);
+
+    function spawnParticles(pos, colorHex) {
+      const pMat = new THREE.MeshBasicMaterial({ color: colorHex });
+      for (let i = 0; i < 8; i++) {
+        const p = new THREE.Mesh(pGeo, pMat);
+        p.position.copy(pos);
+        p.userData.vel = new THREE.Vector3(
+          (Math.random() - 0.5) * 4.5,
+          2 + Math.random() * 3.5,
+          (Math.random() - 0.5) * 4.5
+        );
+        p.userData.life = 0.45;
+        scene.add(p);
+        particles.push(p);
+      }
+    }
+
+    function addBlock(x, y, z, type = 'grass') {
+      const mesh = new THREE.Mesh(blockGeo, mats[type]);
+      mesh.position.set(Math.round(x), Math.round(y), Math.round(z));
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      mesh.userData.type = type;
+      scene.add(mesh);
+      blocks.push(mesh);
+      return mesh;
+    }
+
+    function spawnTree(tx, ty, tz) {
+      for (let y = 1; y <= 3; y++) addBlock(tx, ty + y, tz, 'wood');
+      for (let dx = -1; dx <= 1; dx++) {
+        for (let dz = -1; dz <= 1; dz++) {
+          for (let dy = 3; dy <= 4; dy++) {
+            if (dy === 4 && Math.abs(dx) === 1 && Math.abs(dz) === 1) continue;
+            addBlock(tx + dx, ty + dy, tz + dz, 'leaves');
+          }
+        }
+      }
+      addBlock(tx, ty + 5, tz, 'leaves');
+    }
+
+    // Target Highlight Wireframe
+    const highlightGeo = new THREE.EdgesGeometry(new THREE.BoxGeometry(1.03, 1.03, 1.03));
+    const highlightBox = new THREE.LineSegments(
+      highlightGeo,
+      new THREE.LineBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.95 })
+    );
+    highlightBox.visible = false;
+    scene.add(highlightBox);
+
+    // Build Starter Island + Trees
+    for (let x = -9; x <= 9; x++) {
+      for (let z = -9; z <= 9; z++) {
+        const h = (Math.abs(x) > 6 && Math.abs(z) > 6) ? 1 : 0;
+        for (let y = 0; y <= h; y++) {
+          addBlock(x, y, z, y === h ? 'grass' : 'stone');
+        }
+      }
+    }
+    spawnTree(-5, 0, -5);
+    spawnTree(6, 0, -4);
+    spawnTree(-6, 0, 5);
+    spawnTree(5, 0, 6);
+
+    const centerGlow = new THREE.PointLight(0x38bdf8, 1.2, 18);
+    centerGlow.position.set(0, 3, -4);
+    scene.add(centerGlow);
+
+    // Player state
+    const player = { pos: new THREE.Vector3(0, 2.5, 6), velY: 0, yaw: 0, pitch: 0, onGround: false };
+    camera.position.copy(player.pos);
+
+    const keys = {};
+    let selectedType = 'grass';
+    const hotbarIds = { grass: 's1', stone: 's2', neon: 's3', wood: 's4', leaves: 's5' };
+    const typeColors = { grass: 0x22c55e, stone: 0x64748b, neon: 0x38bdf8, wood: 0x92400e, leaves: 0x16a34a };
+
+    function setSlot(type) {
+      selectedType = type;
+      Object.values(hotbarIds).forEach(id => document.getElementById(id).classList.remove('active'));
+      document.getElementById(hotbarIds[type]).classList.add('active');
+    }
+
+    function toggleTime() {
+      isNight = !isNight;
+      if (isNight) {
+        scene.background = new THREE.Color(skyColors.night);
+        scene.fog.color = new THREE.Color(skyColors.night);
+        sun.intensity = 0.35;
+        sun.color.setHex(0x93c5fd);
+        hemiLight.intensity = 0.35;
+      } else {
+        scene.background = new THREE.Color(skyColors.day);
+        scene.fog.color = new THREE.Color(skyColors.day);
+        sun.intensity = 2.2;
+        sun.color.setHex(0xffedd5);
+        hemiLight.intensity = 0.9;
+      }
+    }
+
+    // AI Auto-Builder (3x3x4 Neon Tower)
+    function aiBuildTower() {
+      initAudio();
+      playSound('ai');
+      const forward = new THREE.Vector3(0, 0, -4).applyEuler(new THREE.Euler(0, player.yaw, 0));
+      const baseX = Math.round(player.pos.x + forward.x);
+      const baseZ = Math.round(player.pos.z + forward.z);
+      for (let y = 1; y <= 4; y++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          for (let dz = -1; dz <= 1; dz++) {
+            const isEdge = Math.abs(dx) === 1 || Math.abs(dz) === 1;
+            if (isEdge || y === 4) {
+              addBlock(baseX + dx, y, baseZ + dz, y === 4 ? 'neon' : 'stone');
+            }
+          }
+        }
+      }
+      spawnParticles(new THREE.Vector3(baseX, 3, baseZ), 0x38bdf8);
+    }
+
+    window.addEventListener('keydown', (e) => {
+      keys[e.code] = true;
+      if (e.code === 'Digit1') setSlot('grass');
+      if (e.code === 'Digit2') setSlot('stone');
+      if (e.code === 'Digit3') setSlot('neon');
+      if (e.code === 'Digit4') setSlot('wood');
+      if (e.code === 'Digit5') setSlot('leaves');
+      if (e.code === 'KeyB') aiBuildTower();
+      if (e.code === 'KeyT') toggleTime();
+    });
+    window.addEventListener('keyup', (e) => { keys[e.code] = false; });
+
+    renderer.domElement.addEventListener('click', () => {
+      initAudio();
+      if (document.pointerLockElement !== renderer.domElement) {
+        renderer.domElement.requestPointerLock();
+      }
+    });
+    renderer.domElement.addEventListener('contextmenu', (e) => e.preventDefault());
+
+    window.addEventListener('mousemove', (e) => {
+      if (document.pointerLockElement !== renderer.domElement) return;
+      player.yaw -= e.movementX * 0.0025;
+      player.pitch -= e.movementY * 0.0025;
+      player.pitch = Math.max(-1.45, Math.min(1.45, player.pitch));
+    });
+
+    const raycaster = new THREE.Raycaster();
+    window.addEventListener('mousedown', (e) => {
+      initAudio();
+      if (document.pointerLockElement !== renderer.domElement) return;
+      raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
+      const hits = raycaster.intersectObjects(blocks).filter(h => h.distance < 8);
+      if (!hits.length) return;
+      const hit = hits[0];
+
+      if (e.button === 0 && !e.shiftKey) {
+        playSound('break');
+        spawnParticles(hit.object.position, typeColors[hit.object.userData.type] || 0xffffff);
+        scene.remove(hit.object);
+        const idx = blocks.indexOf(hit.object);
+        if (idx > -1) blocks.splice(idx, 1);
+      } else if (e.button === 2 || e.shiftKey) {
+        playSound('place');
+        const p = hit.object.position.clone().add(hit.face.normal);
+        addBlock(p.x, p.y, p.z, selectedType);
+        spawnParticles(p, typeColors[selectedType]);
+      }
+    });
+
+    let prev = performance.now();
+    function loop(now) {
+      const dt = Math.min((now - prev) / 1000, 0.05);
+      prev = now;
+
+      // Subtle animated water shimmer
+      water.position.y = -0.25 + Math.sin(now * 0.002) * 0.06;
+
+      const forward = new THREE.Vector3(-Math.sin(player.yaw), 0, -Math.cos(player.yaw));
+      const right = new THREE.Vector3(Math.cos(player.yaw), 0, -Math.sin(player.yaw));
+      const move = new THREE.Vector3();
+      if (keys['KeyW'] || keys['ArrowUp']) move.add(forward);
+      if (keys['KeyS'] || keys['ArrowDown']) move.sub(forward);
+      if (keys['KeyD'] || keys['ArrowRight']) move.add(right);
+      if (keys['KeyA'] || keys['ArrowLeft']) move.sub(right);
+      if (move.lengthSq() > 0) move.normalize().multiplyScalar(6.5 * dt);
+
+      player.pos.add(move);
+
+      if (keys['Space'] && player.onGround) {
+        initAudio();
+        playSound('jump');
+        player.velY = 7.4;
+        player.onGround = false;
+      }
+      player.velY -= 18 * dt;
+      player.pos.y += player.velY * dt;
+
+      if (player.pos.y <= 2.1) {
+        player.pos.y = 2.1;
+        player.velY = 0;
+        player.onGround = true;
+      }
+
+      camera.position.copy(player.pos);
+      camera.rotation.order = 'YXZ';
+      camera.rotation.y = player.yaw;
+      camera.rotation.x = player.pitch;
+
+      if (document.pointerLockElement === renderer.domElement) {
+        raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
+        const hits = raycaster.intersectObjects(blocks).filter(h => h.distance < 8);
+        if (hits.length) {
+          highlightBox.visible = true;
+          highlightBox.position.copy(hits[0].object.position);
+        } else {
+          highlightBox.visible = false;
+        }
+      } else {
+        highlightBox.visible = false;
+      }
+
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const p = particles[i];
+        p.userData.life -= dt;
+        p.userData.vel.y -= 12 * dt;
+        p.position.addScaledVector(p.userData.vel, dt);
+        p.scale.setScalar(Math.max(0.01, p.userData.life * 2));
+        if (p.userData.life <= 0) {
+          scene.remove(p);
+          particles.splice(i, 1);
+        }
+      }
+
+      renderer.render(scene, camera);
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+  </script>
+</body>
+</html>
